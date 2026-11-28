@@ -363,8 +363,10 @@ enum class IncomingAppAction {
 enum class LiveLensMode(val label: String) {
     AUTO_EXPLAIN("AUTO-EXPLAIN"),
     LIVE_TRANSLATOR("TRANSLATE"),
-    SOLVE_STEP_BY_STEP("SOLVE MATH"),
-    WHITEBOARD_TO_CODE("CODE / DIAGRAM")
+    SOLVE_STEP_BY_STEP("SOLVE"),
+    TO_LATEX("TO LATEX"),
+    WHITEBOARD_TO_CODE("TO CODE"),
+    EXTRACT_TABLE("EXTRACT TABLE")
 }
 
 data class LiveLensOverlayRegion(
@@ -385,9 +387,32 @@ data class UserMemoryInfo(
     val profile: String = "ALL",
     val source: String = "Manual",
     val createdAt: Long = System.currentTimeMillis(),
-    val expiresAtMs: Long? = null
+    val expiresAtMs: Long? = null,
+    val triggerKeywords: String = ""
 ) {
     val isTemporary: Boolean get() = expiresAtMs != null
+    val hasTriggerKeywords: Boolean get() = parsedTriggerKeywords().isNotEmpty()
+
+    fun parsedTriggerKeywords(): List<String> =
+        triggerKeywords
+            .split(',', ';')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    fun matchesPromptKeywords(prompt: String): Boolean {
+        val keywords = parsedTriggerKeywords()
+        if (keywords.isEmpty() || prompt.isBlank()) return false
+        val normalizedPrompt = prompt.lowercase()
+        return keywords.any { kw ->
+            if (kw.contains(' ') || kw.any { !it.isLetterOrDigit() }) {
+                normalizedPrompt.contains(kw)
+            } else {
+                Regex("(?<![a-z0-9_])${Regex.escape(kw)}(?![a-z0-9_])").containsMatchIn(normalizedPrompt)
+            }
+        }
+    }
+
     fun remainingDays(nowMs: Long = System.currentTimeMillis()): Int? {
         val exp = expiresAtMs ?: return null
         val diff = exp - nowMs

@@ -160,6 +160,8 @@ data class ChatUiState(
     val pinnedReference: PinnedReferenceItem? = null,
     val pendingNewChatTakeawayCount: Int? = null,
     val isExtractingSessionTakeaways: Boolean = false,
+    val scratchpadText: String = "",
+    val triggeredContextRulesByMessageId: Map<Long, List<String>> = emptyMap(),
     val pinnedModelIds: List<Long> = emptyList(),
     val modelLatencyMs: Map<Long, Long> = emptyMap(),
     val quotedMessage: MessageEntity? = null,
@@ -269,6 +271,7 @@ class ChatViewModel(
     private val pinnedReference = MutableStateFlow<PinnedReferenceItem?>(null)
     private val pendingNewChatTakeawayCount = MutableStateFlow<Int?>(null)
     private val isExtractingSessionTakeaways = MutableStateFlow(false)
+    private val triggeredContextRulesByMessageId = MutableStateFlow<Map<Long, List<String>>>(emptyMap())
     private val lastFailedPrompt = MutableStateFlow<String?>(null)
     private val isSavingNote = MutableStateFlow(false)
     private val tokenDietEnabled = MutableStateFlow(false)
@@ -694,6 +697,16 @@ class ChatViewModel(
             pinnedReference = wu.pinnedReference,
             pendingNewChatTakeawayCount = wu.pendingNewChatTakeawayCount,
             isExtractingSessionTakeaways = wu.isExtractingSessionTakeaways
+        )
+    }.combine(
+        combine(
+            repository.scratchpadTextFlow,
+            triggeredContextRulesByMessageId
+        ) { padText, triggeredMap -> padText to triggeredMap }
+    ) { state, (padText, triggeredMap) ->
+        state.copy(
+            scratchpadText = padText,
+            triggeredContextRulesByMessageId = triggeredMap
         )
     }.stateIn(
         scope = viewModelScope,
@@ -1703,7 +1716,8 @@ class ChatViewModel(
         fact: String,
         category: String = "Preference",
         profile: String? = null,
-        temporary7Days: Boolean = false
+        temporary7Days: Boolean = false,
+        triggerKeywords: String = ""
     ) {
         viewModelScope.launch {
             val id = repository.addMemory(
@@ -1711,15 +1725,71 @@ class ChatViewModel(
                 category = category,
                 source = "Manual",
                 profile = profile,
-                temporary7Days = temporary7Days
+                temporary7Days = temporary7Days,
+                triggerKeywords = triggerKeywords
             )
             if (id > 0L) {
-                statusNotice.value = if (temporary7Days) {
-                    "MEMORY // Saved to Memory Bank (7-day TTL)."
-                } else {
-                    "MEMORY // Saved to Memory Bank."
+                statusNotice.value = when {
+                    triggerKeywords.isNotBlank() -> "MEMORY // Saved conditional rule (${triggerKeywords.trim()})."
+                    temporary7Days -> "MEMORY // Saved to Memory Bank (7-day TTL)."
+                    else -> "MEMORY // Saved to Memory Bank."
                 }
             }
+        }
+    }
+
+    fun rememberMessage(message: MessageEntity) {
+        val text = message.content.trim()
+        if (text.isEmpty()) return
+        viewModelScope.launch {
+            statusNotice.value = "MEMORY // Saving takeaway to Memory Bank…"
+            val (id, savedFact) = repository.rememberMessageToMemoryFast(
+                content = text,
+                role = message.role,
+                fallbackModel = uiState.value.selectedModel
+            )
+            if (id > 0L) {
+                memoryUpdatedToast.value = "MEMORY // UPDATED · ${savedFact.take(44)}"
+                statusNotice.value = "MEMORY // Saved: ${savedFact.take(64)}"
+            } else {
+                statusNotice.value = "MEMORY // Already saved in Memory Bank."
+            }
+        }
+    }
+
+    fun forkConversationFromMessage(message: MessageEntity) {
+        val convId = activeConversationId.value ?: return
+        if (uiState.value.ghostModeEnabled || isStreaming.value) return
+        viewModelScope.launch {
+            val newConvId = repository.forkConversationFromMessage(
+                sourceConversationId = convId,
+                upToMessageId = message.id
+            )
+            if (newConvId != null && newConvId > 0L) {
+                activeConversationId.value = newConvId
+                repository.setActiveConversationId(newConvId)
+                selectedBranchByParent.value = emptyMap()
+                quotedMessage.value = null
+                followUpSuggestions.value = emptyList()
+                statusNotice.value = "FORK // Branched conversation into new session."
+            } else {
+                statusNotice.value = "FORK // Could not fork from this message."
+            }
+        }
+    }
+
+    fun updateScratchpad(text: String) {
+        viewModelScope.launch {
+            repository.setScratchpadText(text)
+        }
+    }
+
+    fun sendToScratchpad(snippet: String, label: String? = null) {
+        val clean = snippet.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            repository.appendToScratchpad(clean, label)
+            statusNotice.value = "SCRATCHPAD // Snippet saved to persistent pad."
         }
     }
 
@@ -2764,6 +2834,17 @@ class ChatViewModel(
 
                 redoStackByConv.update { it - convId }
 
+                val matchedConditionalRules = if (state.memoryInjectionEnabled) {
+                    repository.evaluateMatchingConditionalMemories(
+                        prompt = finalPrompt,
+                        memories = state.memories,
+                        activeProfile = state.activeMemoryProfile
+                    )
+                } else {
+                    emptyList()
+                }
+                var recordedRulesForTurn = false
+
                 repository.sendChatMessage(
                     conversationId = convId,
                     promptText = finalPrompt,
@@ -2778,6 +2859,12 @@ class ChatViewModel(
                     },
                     onBranchCreated = { parentKey, childId ->
                         selectedBranchByParent.update { it + (parentKey to childId) }
+                        if (!recordedRulesForTurn && matchedConditionalRules.isNotEmpty()) {
+                            recordedRulesForTurn = true
+                            triggeredContextRulesByMessageId.update {
+                                it + (childId to matchedConditionalRules.map { m -> m.fact })
+                            }
+                        }
                     },
                     onDeviceActionTriggered = { triggered ->
                         val enriched = enrichDeviceAction(triggered)

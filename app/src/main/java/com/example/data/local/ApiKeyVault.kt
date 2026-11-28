@@ -105,6 +105,8 @@ class ApiKeyVault(private val context: Context) {
         val KEY_SMART_CLIPBOARD_PILL_ENABLED = booleanPreferencesKey("smart_clipboard_pill_enabled")
         val KEY_MEMORY_EXPIRY_MAP = stringPreferencesKey("memory_expiry_map_json")
         val KEY_PROVIDER_ONLY_FREE_MAP = stringPreferencesKey("provider_only_free_map_json")
+        val KEY_MEMORY_TRIGGERS_MAP = stringPreferencesKey("memory_triggers_map_json")
+        val KEY_WORKSPACE_SCRATCHPAD = stringPreferencesKey("workspace_scratchpad_text")
     }
 
     private val sessionPinKey = MutableStateFlow<SecretKey?>(null)
@@ -423,6 +425,58 @@ class ApiKeyVault(private val context: Context) {
 
     suspend fun clearMemoryExpiries() {
         context.keyVaultDataStore.edit { it.remove(KEY_MEMORY_EXPIRY_MAP) }
+    }
+
+    val memoryTriggersMapFlow: Flow<Map<Long, String>> = context.keyVaultDataStore.data.map { prefs ->
+        val raw = prefs[KEY_MEMORY_TRIGGERS_MAP].orEmpty()
+        if (raw.isBlank()) return@map emptyMap()
+        runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val id = k.toLongOrNull() ?: continue
+                    val kw = obj.optString(k, "").trim()
+                    if (kw.isNotEmpty()) put(id, kw)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    suspend fun setMemoryTriggerKeywords(memoryId: Long, keywords: String) {
+        if (memoryId <= 0L) return
+        val normalized = keywords
+            .split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .joinToString(", ")
+        context.keyVaultDataStore.edit { prefs ->
+            val obj = runCatching {
+                JSONObject(prefs[KEY_MEMORY_TRIGGERS_MAP].orEmpty().ifBlank { "{}" })
+            }.getOrDefault(JSONObject())
+            if (normalized.isEmpty()) {
+                obj.remove(memoryId.toString())
+            } else {
+                obj.put(memoryId.toString(), normalized)
+            }
+            prefs[KEY_MEMORY_TRIGGERS_MAP] = obj.toString()
+        }
+    }
+
+    suspend fun clearMemoryTriggers() {
+        context.keyVaultDataStore.edit { it.remove(KEY_MEMORY_TRIGGERS_MAP) }
+    }
+
+    val scratchpadTextFlow: Flow<String> = context.keyVaultDataStore.data.map { prefs ->
+        prefs[KEY_WORKSPACE_SCRATCHPAD].orEmpty()
+    }
+
+    suspend fun setScratchpadText(text: String) {
+        context.keyVaultDataStore.edit { prefs ->
+            prefs[KEY_WORKSPACE_SCRATCHPAD] = text
+        }
     }
 
     val providerOnlyFreeMapFlow: Flow<Map<Long, Boolean>> = context.keyVaultDataStore.data.map { prefs ->

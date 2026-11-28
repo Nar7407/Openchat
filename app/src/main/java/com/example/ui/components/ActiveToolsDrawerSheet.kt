@@ -28,27 +28,39 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.ReasoningEffort
 import com.example.domain.model.SelectableModel
+import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SwissCanvas
 import com.example.ui.theme.SwissConcrete
 import com.example.ui.theme.SwissInk
@@ -57,6 +69,9 @@ import com.example.ui.theme.SwissPaper
 import com.example.ui.theme.SwissSignalRed
 import com.example.ui.theme.SwissSubtleFill
 import com.example.ui.theme.SwissWhite
+import kotlinx.coroutines.delay
+
+enum class RightDrawerTab { TOOLS, SCRATCHPAD }
 
 /**
  * Right-edge swipe-in Active Tools & Context Drawer for mobile thumb-gesture navigation.
@@ -89,8 +104,21 @@ fun ActiveToolsDrawerSheet(
     onOpenKnowledge: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
+    activeTab: RightDrawerTab = RightDrawerTab.TOOLS,
+    onSelectTab: (RightDrawerTab) -> Unit = {},
+    scratchpadText: String = "",
+    onUpdateScratchpad: (String) -> Unit = {},
+    onInsertScratchpadToPrompt: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val clipboard = LocalClipboardManager.current
+    var copiedPad by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedPad) {
+        if (copiedPad) {
+            delay(1600L)
+            copiedPad = false
+        }
+    }
     Box(modifier = modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = visible,
@@ -144,7 +172,11 @@ fun ActiveToolsDrawerSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "CTX // ACTIVE TOOLS & CONTEXT",
+                            text = if (activeTab == RightDrawerTab.SCRATCHPAD) {
+                                "PAD // PERSISTENT SCRATCHPAD"
+                            } else {
+                                "CTX // ACTIVE TOOLS & CONTEXT"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = SwissSignalRed
                         )
@@ -165,6 +197,158 @@ fun ActiveToolsDrawerSheet(
                     )
                 }
 
+                // 2-Tab Bar: [ TOOLS ] | [ SCRATCHPAD ]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SwissPaper)
+                        .border(1.dp, SwissInk, RectangleShape)
+                ) {
+                    val toolsActive = activeTab == RightDrawerTab.TOOLS
+                    val padActive = activeTab == RightDrawerTab.SCRATCHPAD
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(if (toolsActive) SwissInk else SwissPaper, RectangleShape)
+                            .clickable { onSelectTab(RightDrawerTab.TOOLS) }
+                            .padding(vertical = 9.dp)
+                            .testTag("drawer_tab_tools"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "TOOLS & CTX",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (toolsActive) SwissWhite else SwissInk
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(34.dp)
+                            .background(SwissInk)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(if (padActive) SwissSignalRed else SwissPaper, RectangleShape)
+                            .clickable { onSelectTab(RightDrawerTab.SCRATCHPAD) }
+                            .padding(vertical = 9.dp)
+                            .testTag("drawer_tab_scratchpad"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val padBadge = if (scratchpadText.isNotBlank()) " · ${scratchpadText.length}" else ""
+                        Text(
+                            text = "SCRATCHPAD$padBadge",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (padActive) SwissWhite else SwissInk
+                        )
+                    }
+                }
+
+                if (activeTab == RightDrawerTab.SCRATCHPAD) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.EditNote,
+                                    contentDescription = null,
+                                    tint = SwissSignalRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "PERSISTED ACROSS ALL SESSIONS",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = SwissMuted
+                                )
+                            }
+                            Text(
+                                text = "${scratchpadText.lines().size}L",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SwissMuted
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = scratchpadText,
+                            onValueChange = onUpdateScratchpad,
+                            placeholder = {
+                                Text(
+                                    "Draft notes, paste snippets, or tap [+ PAD] on any AI reply or code block…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SwissMuted
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                color = SwissInk
+                            ),
+                            shape = RectangleShape,
+                            colors = swissTextFieldColors(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .testTag("workspace_scratchpad_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SwissButton(
+                                text = if (copiedPad) "Copied" else "Copy",
+                                leadingIcon = Icons.Outlined.ContentCopy,
+                                variant = SwissButtonVariant.OUTLINE,
+                                enabled = scratchpadText.isNotBlank(),
+                                minHeight = 42.dp,
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(scratchpadText))
+                                    copiedPad = true
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("scratchpad_copy_btn")
+                            )
+                            SwissButton(
+                                text = "Clear",
+                                leadingIcon = Icons.Outlined.DeleteOutline,
+                                variant = SwissButtonVariant.OUTLINE,
+                                enabled = scratchpadText.isNotBlank(),
+                                minHeight = 42.dp,
+                                onClick = { onUpdateScratchpad("") },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("scratchpad_clear_btn")
+                            )
+                        }
+
+                        SwissButton(
+                            text = "Insert Into Chat Input",
+                            variant = SwissButtonVariant.PRIMARY,
+                            enabled = scratchpadText.isNotBlank(),
+                            minHeight = 44.dp,
+                            onClick = {
+                                onInsertScratchpadToPrompt(scratchpadText)
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("scratchpad_insert_btn")
+                        )
+                    }
+                } else {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -386,6 +570,7 @@ fun ActiveToolsDrawerSheet(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                }
                 }
             }
         }

@@ -261,6 +261,7 @@ fun ScreenScanSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(SwissSubtleFill)
+                        .horizontalScroll(rememberScrollState())
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -268,14 +269,13 @@ fun ScreenScanSheet(
                         val active = scanMode == mode
                         Row(
                             modifier = Modifier
-                                .weight(1f)
                                 .background(if (active) SwissInk else SwissWhite, RectangleShape)
                                 .border(1.dp, SwissInk, RectangleShape)
                                 .clickable {
                                     scanMode = mode
                                     capturedBitmap?.let { analyzeBitmap(it) }
                                 }
-                                .padding(horizontal = 8.dp, vertical = 8.dp)
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
                                 .testTag("screen_scan_mode_${mode.name.lowercase()}"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
@@ -285,7 +285,9 @@ fun ScreenScanSheet(
                                     LiveLensMode.AUTO_EXPLAIN -> Icons.Outlined.AutoAwesome
                                     LiveLensMode.LIVE_TRANSLATOR -> Icons.Outlined.Translate
                                     LiveLensMode.SOLVE_STEP_BY_STEP -> Icons.Outlined.Calculate
+                                    LiveLensMode.TO_LATEX -> Icons.Outlined.AutoAwesome
                                     LiveLensMode.WHITEBOARD_TO_CODE -> Icons.Outlined.Code
+                                    LiveLensMode.EXTRACT_TABLE -> Icons.Outlined.ContentCopy
                                 },
                                 contentDescription = null,
                                 tint = if (active) SwissWhite else SwissInk,

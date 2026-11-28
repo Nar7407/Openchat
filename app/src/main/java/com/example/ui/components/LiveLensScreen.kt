@@ -113,6 +113,7 @@ import com.example.ui.theme.SwissSignalRed
 import com.example.ui.theme.SwissVerifiedInk
 import com.example.ui.theme.SwissWhite
 import com.example.util.DetectedBarcode
+import com.example.util.MarkdownTableCsvExporter
 import com.example.util.LiveLensBarcodeDetector
 import com.example.util.LiveLensHistoryEntry
 import com.example.util.LiveLensHistoryStore
@@ -873,7 +874,9 @@ fun LiveLensScreen(
                             LiveLensMode.AUTO_EXPLAIN -> "Auto-Explainer"
                             LiveLensMode.LIVE_TRANSLATOR -> "Live Translator → $targetLanguage"
                             LiveLensMode.SOLVE_STEP_BY_STEP -> "Solve Step-by-Step (LaTeX)"
-                            LiveLensMode.WHITEBOARD_TO_CODE -> "Whiteboard / UI → Code & Diagram"
+                            LiveLensMode.TO_LATEX -> "Equations → Clean LaTeX"
+                            LiveLensMode.WHITEBOARD_TO_CODE -> "OCR → Formatted Code"
+                            LiveLensMode.EXTRACT_TABLE -> "Schedule / Receipt → Table & CSV"
                         },
                         style = MaterialTheme.typography.titleSmall,
                         color = SwissWhite,
@@ -926,10 +929,11 @@ fun LiveLensScreen(
                 )
             }
 
-            // Mode Switcher Bar: Auto-Explain vs Live Translator
+            // Mode Switcher Bar (Horizontally scrollable across all Live Lens modes)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -937,11 +941,13 @@ fun LiveLensScreen(
                     val selected = lensMode == mode
                     Row(
                         modifier = Modifier
-                            .weight(1f)
                             .background(if (selected) SwissSignalRed else Color.Transparent, RectangleShape)
                             .border(1.dp, if (selected) SwissSignalRed else SwissWhite.copy(alpha = 0.5f), RectangleShape)
-                            .clickable { lensMode = mode }
-                            .padding(vertical = 7.dp, horizontal = 8.dp)
+                            .clickable {
+                                lensMode = mode
+                                if (mode != LiveLensMode.LIVE_TRANSLATOR) translateOverlayEnabled = false
+                            }
+                            .padding(vertical = 7.dp, horizontal = 9.dp)
                             .testTag("lens_mode_${mode.name.lowercase()}"),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
@@ -951,7 +957,9 @@ fun LiveLensScreen(
                                 LiveLensMode.AUTO_EXPLAIN -> Icons.Outlined.CenterFocusStrong
                                 LiveLensMode.LIVE_TRANSLATOR -> Icons.Outlined.Translate
                                 LiveLensMode.SOLVE_STEP_BY_STEP -> Icons.Outlined.Calculate
+                                LiveLensMode.TO_LATEX -> Icons.Outlined.NoteAdd
                                 LiveLensMode.WHITEBOARD_TO_CODE -> Icons.Outlined.Code
+                                LiveLensMode.EXTRACT_TABLE -> Icons.Outlined.ContentCopy
                             },
                             contentDescription = null,
                             tint = SwissWhite,
@@ -1425,6 +1433,23 @@ fun LiveLensScreen(
                                     null
                                 }
                             }
+                            val extractedCsv = remember(answer, lensMode) {
+                                if (lensMode == LiveLensMode.EXTRACT_TABLE || answer.contains("|---") || answer.contains("| ---")) {
+                                    MarkdownTableCsvExporter.extractMarkdownTableToCsv(answer)
+                                } else {
+                                    null
+                                }
+                            }
+                            val extractedLatex = remember(answer, lensMode) {
+                                if (lensMode == LiveLensMode.TO_LATEX) {
+                                    MarkdownTableCsvExporter.extractCleanLatex(answer)
+                                } else {
+                                    null
+                                }
+                            }
+                            var copiedCsv by remember(answer) { mutableStateOf(false) }
+                            var copiedLatex by remember(answer) { mutableStateOf(false) }
+
                             if (parsedSolver != null) {
                                 InteractiveSolverCardsView(
                                     solution = parsedSolver,
@@ -1437,19 +1462,87 @@ fun LiveLensScreen(
                                         )
                                     }
                                 )
-                            } else if (lensMode == LiveLensMode.SOLVE_STEP_BY_STEP || lensMode == LiveLensMode.WHITEBOARD_TO_CODE) {
-                                LatexMathMarkdownView(content = answer)
-                                val htmlSnippet = extractHtmlBlock(answer)
-                                if (htmlSnippet != null) {
-                                    Spacer(Modifier.height(8.dp))
-                                    SwissButton(
-                                        text = "LIVE HTML PREVIEW",
-                                        leadingIcon = Icons.Outlined.PlayArrow,
-                                        variant = SwissButtonVariant.PRIMARY,
-                                        onClick = { htmlPreviewSource = htmlSnippet },
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                            } else if (lensMode == LiveLensMode.TO_LATEX) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    LatexMathMarkdownView(content = answer)
+                                    if (!extractedLatex.isNullOrBlank()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(SwissInk, RectangleShape)
+                                                .border(1.dp, SwissInk, RectangleShape)
+                                                .clickable {
+                                                    clipboard.setText(AnnotatedString(extractedLatex))
+                                                    copiedLatex = true
+                                                    failoverNotice = "LATEX // Clean LaTeX block copied to clipboard"
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 9.dp)
+                                                .testTag("live_lens_copy_latex_button"),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "RAW LATEX // READY TO PASTE",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = SwissCanvas
+                                            )
+                                            Text(
+                                                text = if (copiedLatex) "[ COPIED LATEX ]" else "[ COPY LATEX ]",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = if (copiedLatex) SwissSignalRed else SwissWhite
+                                            )
+                                        }
+                                    }
                                 }
+                            } else if (lensMode == LiveLensMode.EXTRACT_TABLE) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    MarkdownText(markdown = answer)
+                                    val csvPayload = extractedCsv
+                                    if (!csvPayload.isNullOrBlank()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(if (copiedCsv) SwissInk else SwissSignalRed, RectangleShape)
+                                                .border(1.dp, SwissInk, RectangleShape)
+                                                .clickable {
+                                                    clipboard.setText(AnnotatedString(csvPayload))
+                                                    copiedCsv = true
+                                                    failoverNotice = "TABLE // Exported structured CSV to clipboard"
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                                .testTag("live_lens_copy_csv_button"),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "STRUCTURED TABLE // CSV EXPORT",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = SwissWhite
+                                            )
+                                            Text(
+                                                text = if (copiedCsv) "[ COPIED CSV ]" else "[ COPY AS CSV ]",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = SwissWhite
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (lensMode == LiveLensMode.WHITEBOARD_TO_CODE) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    MarkdownText(markdown = answer)
+                                    val htmlSnippet = extractHtmlBlock(answer)
+                                    if (htmlSnippet != null) {
+                                        SwissButton(
+                                            text = "LIVE HTML PREVIEW",
+                                            leadingIcon = Icons.Outlined.PlayArrow,
+                                            variant = SwissButtonVariant.PRIMARY,
+                                            onClick = { htmlPreviewSource = htmlSnippet },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            } else if (lensMode == LiveLensMode.SOLVE_STEP_BY_STEP) {
+                                LatexMathMarkdownView(content = answer)
                             } else {
                                 Text(
                                     text = answer,
@@ -1484,6 +1577,60 @@ fun LiveLensScreen(
                     }
                 }
             )
+
+            // 4-Pill Quick Output Mode Selector directly above the Live Lens Shutter
+            val quickOutputModes = remember {
+                listOf(
+                    LiveLensMode.SOLVE_STEP_BY_STEP to "[SOLVE]",
+                    LiveLensMode.TO_LATEX to "[TO LATEX]",
+                    LiveLensMode.WHITEBOARD_TO_CODE to "[TO CODE]",
+                    LiveLensMode.EXTRACT_TABLE to "[EXTRACT TABLE]"
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SwissInk.copy(alpha = 0.90f))
+                    .border(1.dp, SwissWhite.copy(alpha = 0.25f), RectangleShape)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .testTag("live_lens_quick_output_mode_bar"),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                quickOutputModes.forEach { (mode, pillLabel) ->
+                    val isSelected = lensMode == mode && !translateOverlayEnabled
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(
+                                if (isSelected) SwissSignalRed else SwissCanvas.copy(alpha = 0.12f),
+                                RectangleShape
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) SwissSignalRed else SwissWhite.copy(alpha = 0.45f),
+                                shape = RectangleShape
+                            )
+                            .clickable {
+                                lensMode = mode
+                                translateOverlayEnabled = false
+                            }
+                            .padding(horizontal = 4.dp, vertical = 8.dp)
+                            .testTag("lens_quick_mode_${mode.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = pillLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = SwissWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
 
             // Bottom Shutter & Auto-Capture Control Bar
             Row(
@@ -1546,7 +1693,9 @@ fun LiveLensScreen(
                         translateOverlayEnabled -> "Translate View"
                         lensMode == LiveLensMode.LIVE_TRANSLATOR -> "Freeze & Translate"
                         lensMode == LiveLensMode.SOLVE_STEP_BY_STEP -> "Freeze & Solve"
+                        lensMode == LiveLensMode.TO_LATEX -> "Freeze & LaTeX"
                         lensMode == LiveLensMode.WHITEBOARD_TO_CODE -> "Freeze & Code"
+                        lensMode == LiveLensMode.EXTRACT_TABLE -> "Freeze & Table"
                         else -> "Freeze & Scan"
                     },
                     variant = SwissButtonVariant.PRIMARY,
@@ -1583,7 +1732,9 @@ fun LiveLensScreen(
             val actionVerb = when (lensMode) {
                 LiveLensMode.LIVE_TRANSLATOR -> "Translate"
                 LiveLensMode.SOLVE_STEP_BY_STEP -> "Solve"
-                LiveLensMode.WHITEBOARD_TO_CODE -> "Digitize"
+                LiveLensMode.TO_LATEX -> "To LaTeX"
+                LiveLensMode.WHITEBOARD_TO_CODE -> "To Code"
+                LiveLensMode.EXTRACT_TABLE -> "Extract Table"
                 LiveLensMode.AUTO_EXPLAIN -> "Explain"
             }
             LiveLensFreezeSelectOverlay(

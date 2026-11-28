@@ -104,7 +104,8 @@ fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     showThinking: Boolean = true,
-    thinkingDurationSec: Int? = null
+    thinkingDurationSec: Int? = null,
+    onSendToScratchpad: ((String) -> Unit)? = null
 ) {
     val segments = remember(markdown) { splitThinkingSegments(markdown) }
     val hasMathOrDerivation = remember(markdown) { OverleafLatexExporter.containsMathOrDerivation(markdown) }
@@ -236,7 +237,8 @@ fun MarkdownText(
                 is MarkdownBlock.CodeBlock -> {
                     CodeBlockCard(
                         language = block.language,
-                        code = block.code
+                        code = block.code,
+                        onSendToScratchpad = onSendToScratchpad
                     )
                 }
             }
@@ -391,10 +393,12 @@ fun CitationPillsRow(
 @Composable
 private fun CodeBlockCard(
     language: String,
-    code: String
+    code: String,
+    onSendToScratchpad: ((String) -> Unit)? = null
 ) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
+    var sentToPad by remember { mutableStateOf(false) }
     var showFullscreenPreview by remember { mutableStateOf(false) }
     var showInlinePreview by remember { mutableStateOf(false) }
     var showRunner by remember { mutableStateOf(false) }
@@ -407,6 +411,12 @@ private fun CodeBlockCard(
         if (copied) {
             delay(1800L)
             copied = false
+        }
+    }
+    LaunchedEffect(sentToPad) {
+        if (sentToPad) {
+            delay(1800L)
+            sentToPad = false
         }
     }
 
@@ -495,6 +505,25 @@ private fun CodeBlockCard(
                         ) {
                             Text(
                                 text = "[ RUN ]",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SwissWhite
+                            )
+                        }
+                    }
+                    if (onSendToScratchpad != null) {
+                        Box(
+                            modifier = Modifier
+                                .background(if (sentToPad) SwissSignalRed else SwissInk)
+                                .clickable {
+                                    val fenced = if (language.isNotBlank()) "```$language\n$code\n```" else code
+                                    onSendToScratchpad(fenced)
+                                    sentToPad = true
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                                .testTag("send_code_to_scratchpad_button")
+                        ) {
+                            Text(
+                                text = if (sentToPad) "[ IN PAD ]" else "[ + PAD ]",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SwissWhite
                             )

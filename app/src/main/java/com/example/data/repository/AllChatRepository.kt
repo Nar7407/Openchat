@@ -263,13 +263,15 @@ class AllChatRepository(
     val activeMemoryProfileFlow: Flow<MemoryProfile> = apiKeyVault.activeMemoryProfileFlow
     val semanticAutoAttachFlow: Flow<Boolean> = apiKeyVault.semanticAutoAttachFlow
     val smartClipboardPillEnabledFlow: Flow<Boolean> = apiKeyVault.smartClipboardPillEnabledFlow
+    val scratchpadTextFlow: Flow<String> = apiKeyVault.scratchpadTextFlow
 
     val memoriesFlow: Flow<List<UserMemoryInfo>> = combine(
         userMemoryDao.observeAll(),
         apiKeyVault.pinnedMemoryIdsFlow,
         apiKeyVault.memoryProfileMapFlow,
-        apiKeyVault.memoryExpiryMapFlow
-    ) { list, pinnedIds, profileMap, expiryMap ->
+        apiKeyVault.memoryExpiryMapFlow,
+        apiKeyVault.memoryTriggersMapFlow
+    ) { list, pinnedIds, profileMap, expiryMap, triggerMap ->
         val now = System.currentTimeMillis()
         list.mapNotNull { entity ->
             val exp = expiryMap[entity.id]
@@ -279,13 +281,48 @@ class AllChatRepository(
                 entity.toDomain().copy(
                     isPinned = entity.id in pinnedIds,
                     profile = profileMap[entity.id] ?: "ALL",
-                    expiresAtMs = exp
+                    expiresAtMs = exp,
+                    triggerKeywords = triggerMap[entity.id].orEmpty()
                 )
             }
         }.sortedWith(
             compareByDescending<UserMemoryInfo> { it.isPinned }
                 .thenByDescending { it.createdAt }
         )
+    }
+
+    suspend fun setScratchpadText(text: String) =
+        apiKeyVault.setScratchpadText(text)
+
+    suspend fun appendToScratchpad(snippet: String, label: String? = null) {
+        val clean = snippet.trim()
+        if (clean.isEmpty()) return
+        val existing = apiKeyVault.scratchpadTextFlow.first()
+        val header = label?.trim()?.takeIf { it.isNotEmpty() }?.let { "// $it\n" }.orEmpty()
+        val updated = if (existing.isBlank()) {
+            "$header$clean"
+        } else {
+            "${existing.trimEnd()}\n\n---\n$header$clean"
+        }
+        apiKeyVault.setScratchpadText(updated)
+    }
+
+    fun evaluateMatchingConditionalMemories(
+        prompt: String,
+        memories: List<UserMemoryInfo>,
+        activeProfile: MemoryProfile
+    ): List<UserMemoryInfo> {
+        if (prompt.isBlank() || memories.isEmpty()) return emptyList()
+        val activeProfileName = activeProfile.name
+        return memories.filter { mem ->
+            mem.isEnabled &&
+                !mem.isPinned &&
+                mem.hasTriggerKeywords &&
+                (activeProfile == MemoryProfile.ALL ||
+                    mem.profile.equals("ALL", ignoreCase = true) ||
+                    mem.profile.equals(activeProfileName, ignoreCase = true)) &&
+                mem.matchesPromptKeywords(prompt)
+        }
     }
 
     suspend fun togglePinnedModelId(modelDbId: Long, maxPins: Int = 4): Pair<Boolean, Boolean> =
@@ -563,7 +600,8 @@ class AllChatRepository(
         category: String = "Preference",
         source: String = "Manual",
         profile: String? = null,
-        temporary7Days: Boolean = false
+        temporary7Days: Boolean = false,
+        triggerKeywords: String = ""
     ): Long {
         val clean = fact.trim()
         if (clean.isEmpty()) return -1L
@@ -588,6 +626,9 @@ class AllChatRepository(
             )
             apiKeyVault.setMemoryProfile(conflicting.id, targetProfile)
             apiKeyVault.setMemoryExpiry(conflicting.id, expiryMs)
+            if (triggerKeywords.isNotBlank()) {
+                apiKeyVault.setMemoryTriggerKeywords(conflicting.id, triggerKeywords)
+            }
             return conflicting.id
         }
 
@@ -603,6 +644,9 @@ class AllChatRepository(
             apiKeyVault.setMemoryProfile(insertedId, targetProfile)
             if (expiryMs != null) {
                 apiKeyVault.setMemoryExpiry(insertedId, expiryMs)
+            }
+            if (triggerKeywords.isNotBlank()) {
+                apiKeyVault.setMemoryTriggerKeywords(insertedId, triggerKeywords)
             }
         }
         return insertedId
@@ -736,6 +780,7 @@ class AllChatRepository(
         )
         apiKeyVault.setMemoryProfile(memory.id, memory.profile)
         apiKeyVault.setMemoryExpiry(memory.id, memory.expiresAtMs)
+        apiKeyVault.setMemoryTriggerKeywords(memory.id, memory.triggerKeywords)
     }
 
     suspend fun toggleMemory(id: Long, enabled: Boolean) {
@@ -753,6 +798,7 @@ class AllChatRepository(
         userMemoryDao.deleteById(id)
         apiKeyVault.setMemoryPinned(id, false)
         apiKeyVault.setMemoryExpiry(id, null)
+        apiKeyVault.setMemoryTriggerKeywords(id, "")
     }
 
     suspend fun clearAllMemories() {
@@ -760,6 +806,132 @@ class AllChatRepository(
         apiKeyVault.clearPinnedMemoryIds()
         apiKeyVault.clearMemoryProfiles()
         apiKeyVault.clearMemoryExpiries()
+        apiKeyVault.clearMemoryTriggers()
+    }
+
+    /**
+     * 1-Tap "Remember This" from any user or AI message bubble:
+     * Distills a long message into a crisp, reusable Memory Bank rule using the Fast Utility Model
+     * (or saves concise snippets directly when short or offline).
+     */
+    suspend fun rememberMessageToMemoryFast(
+        content: String,
+        role: String,
+        fallbackModel: SelectableModel?
+    ): Pair<Long, String> = withContext(Dispatchers.IO) {
+        val cleaned = stripReasoningTagsOnly(content)
+            .replace(Regex("```[\\s\\S]*?```"), " [code snippet] ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return@withContext (-1L to "")
+
+        var extractedFact = cleaned.take(180)
+        var category = if (role.equals("USER", ignoreCase = true)) "Preference" else "Workflow"
+
+        if (cleaned.length > 135 && fallbackModel != null) {
+            runCatching {
+                val utilityModel = resolveFastUtilityModel(fallbackModel) ?: fallbackModel
+                val apiKey = getProviderApiKey(utilityModel.provider.id)
+                val prompt = """Extract ONE concise, durable memory rule or takeaway (max 150 characters) from this ${role.lowercase()} message so future chats remember it.
+Return ONLY valid JSON: {"fact":"...", "category":"Preference|Tech|Profile|Workflow"}
+
+MESSAGE:
+${cleaned.take(750)}""".trimIndent()
+                val buf = StringBuilder()
+                withTimeout(12_000L) {
+                    aiRouter.streamChat(
+                        provider = utilityModel.provider,
+                        apiKey = apiKey,
+                        modelId = utilityModel.model.modelId,
+                        messages = listOf(ChatInputMessage(role = "USER", text = prompt)),
+                        options = ChatOptions(maxTokens = 120, injectMemory = false)
+                    ).collect { ev ->
+                        if (ev is StreamEvent.TextDelta) buf.append(ev.text)
+                    }
+                }
+                val raw = buf.toString()
+                val start = raw.indexOf('{')
+                val end = raw.lastIndexOf('}')
+                if (start >= 0 && end > start) {
+                    val obj = JSONObject(raw.substring(start, end + 1))
+                    val f = obj.optString("fact").trim()
+                    if (f.length >= 6) extractedFact = f.take(180)
+                    val c = obj.optString("category").trim()
+                    if (c.isNotEmpty()) category = c
+                }
+            }
+        }
+
+        val id = addMemory(
+            fact = extractedFact,
+            category = category,
+            source = "1-Tap"
+        )
+        id to extractedFact
+    }
+
+    /**
+     * Conversation Branching (`[FORK FROM HERE]`):
+     * Clones the conversation branch up to and including [upToMessageId] into a brand-new Room
+     * conversation (`FORK // <Original Title>`) with remapped `parentMessageId` links.
+     */
+    suspend fun forkConversationFromMessage(
+        sourceConversationId: Long,
+        upToMessageId: Long
+    ): Long? = withContext(Dispatchers.IO) {
+        val source = conversationDao.getById(sourceConversationId) ?: return@withContext null
+        val allMessages = messageDao.getMessages(sourceConversationId)
+        if (allMessages.isEmpty()) return@withContext null
+
+        val byId = allMessages.associateBy { it.id }
+        val target = byId[upToMessageId] ?: return@withContext null
+
+        val chain = mutableListOf<MessageEntity>()
+        val visited = hashSetOf<Long>()
+        var cursor: MessageEntity? = target
+        while (cursor != null && visited.add(cursor.id)) {
+            chain.add(cursor)
+            val parentId = cursor.parentMessageId
+            cursor = if (parentId != null) byId[parentId] else null
+        }
+        val orderedToClone = if (chain.size == 1 && allMessages.size > 1 && target.parentMessageId == null) {
+            allMessages.filter { it.createdAt <= target.createdAt && it.id <= target.id }
+        } else {
+            chain.asReversed()
+        }
+
+        val baseTitle = source.title
+            .removePrefix("FORK // ")
+            .trim()
+            .ifBlank { "Conversation" }
+        val now = System.currentTimeMillis()
+        val newConvId = conversationDao.insert(
+            ConversationEntity(
+                title = "FORK // ${baseTitle.take(36)}",
+                selectedModelDbId = source.selectedModelDbId,
+                activePersonaId = source.activePersonaId,
+                totalPromptTokens = 0,
+                totalCompletionTokens = 0,
+                estimatedCostUsd = 0.0,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        if (newConvId <= 0L) return@withContext null
+
+        var newParentId: Long? = null
+        orderedToClone.forEachIndexed { idx, msg ->
+            val insertedMsgId = messageDao.insert(
+                msg.copy(
+                    id = 0L,
+                    conversationId = newConvId,
+                    parentMessageId = newParentId,
+                    createdAt = now + idx
+                )
+            )
+            newParentId = insertedMsgId
+        }
+        newConvId
     }
 
     /**
@@ -2184,31 +2356,49 @@ class AllChatRepository(
             }
         }
 
-        // 0. Smart Context Injection: Profile-Scoped Pinned + top relevant enabled User Memory Bank facts
+        // 0. Smart Context Injection: Pinned (Always Active) + Keyword-Triggered Conditional Rules + Profile-Scoped General Facts
         val enabledMemoriesRaw = if (effectiveOptions.injectMemory) userMemoryDao.getEnabled() else emptyList()
         val pinnedIds = if (enabledMemoriesRaw.isNotEmpty()) apiKeyVault.pinnedMemoryIdsFlow.first() else emptySet()
         val profileMap = if (enabledMemoriesRaw.isNotEmpty()) apiKeyVault.memoryProfileMapFlow.first() else emptyMap()
+        val triggerMap = if (enabledMemoriesRaw.isNotEmpty()) apiKeyVault.memoryTriggersMapFlow.first() else emptyMap()
+        val expiryMap = if (enabledMemoriesRaw.isNotEmpty()) apiKeyVault.memoryExpiryMapFlow.first() else emptyMap()
+        val nowMemMs = System.currentTimeMillis()
         val activeProfileName = effectiveOptions.activeMemoryProfile.name
-        val enabledMemories = if (activeProfileName == MemoryProfile.ALL.name) {
-            enabledMemoriesRaw
-        } else {
-            enabledMemoriesRaw.filter { m ->
-                val tag = profileMap[m.id] ?: "ALL"
-                tag.equals("ALL", ignoreCase = true) || tag.equals(activeProfileName, ignoreCase = true)
-            }
+        val enabledMemories = enabledMemoriesRaw.filter { m ->
+            val exp = expiryMap[m.id]
+            val notExpired = exp == null || exp > nowMemMs
+            val tag = profileMap[m.id] ?: "ALL"
+            val profileOk = activeProfileName == MemoryProfile.ALL.name ||
+                tag.equals("ALL", ignoreCase = true) ||
+                tag.equals(activeProfileName, ignoreCase = true)
+            notExpired && profileOk
         }
+        val triggeredRuleIds = hashSetOf<Long>()
         val selectedMemories = if (enabledMemories.isNotEmpty()) {
             val queryTokens = normalizeMemoryTokens(latestUserText)
             val pinned = enabledMemories.filter { it.id in pinnedIds }
-            val unpinnedRanked = enabledMemories
-                .filter { it.id !in pinnedIds }
+            val nonPinned = enabledMemories.filter { it.id !in pinnedIds }
+            val conditionalTriggered = nonPinned.filter { m ->
+                val kwRaw = triggerMap[m.id].orEmpty()
+                if (kwRaw.isBlank()) {
+                    false
+                } else {
+                    val info = m.toDomain().copy(triggerKeywords = kwRaw)
+                    val matched = info.matchesPromptKeywords(latestUserText)
+                    if (matched) triggeredRuleIds.add(m.id)
+                    matched
+                }
+            }
+            // Non-pinned memories that HAVE trigger keywords are strictly gated by keyword match.
+            val generalUnpinnedRanked = nonPinned
+                .filter { m -> triggerMap[m.id].isNullOrBlank() }
                 .sortedWith(
                     compareByDescending<UserMemoryEntity> { m ->
                         val memTokens = normalizeMemoryTokens(m.fact + " " + m.category)
                         if (queryTokens.isEmpty()) 0 else memTokens.intersect(queryTokens).size
                     }.thenByDescending { it.createdAt }
                 )
-            (pinned + unpinnedRanked).take(12)
+            (pinned + conditionalTriggered + generalUnpinnedRanked).take(14)
         } else {
             emptyList()
         }
@@ -2216,7 +2406,11 @@ class AllChatRepository(
         // Semantic Search Auto-Attach: attach top conceptual match across Docs, Live Lens scans, and Memory
         if (effectiveOptions.semanticAutoAttach && latestUserText.length >= 4) {
             val allMemInfo = enabledMemories.map { e ->
-                e.toDomain().copy(isPinned = e.id in pinnedIds, profile = profileMap[e.id] ?: "ALL")
+                e.toDomain().copy(
+                    isPinned = e.id in pinnedIds,
+                    profile = profileMap[e.id] ?: "ALL",
+                    triggerKeywords = triggerMap[e.id].orEmpty()
+                )
             }
             val docs = knowledgeDocDao.getAll().map { it.toDomain() }
             val lensHistory = LiveLensHistoryStore.loadAll(context)
@@ -2246,8 +2440,12 @@ class AllChatRepository(
                     buildString {
                         appendLine("### User Memory Bank [PROFILE: $activeProfileName] (Respect Automatically)")
                         selectedMemories.forEach { m ->
-                            val pinTag = if (m.id in pinnedIds) "[PINNED] " else ""
-                            appendLine("- $pinTag[${m.category}] ${m.fact}")
+                            val tagPrefix = when {
+                                m.id in pinnedIds -> "[PINNED] "
+                                m.id in triggeredRuleIds -> "[CONTEXT RULE] "
+                                else -> ""
+                            }
+                            appendLine("- $tagPrefix[${m.category}] ${m.fact}")
                         }
                     }.trim()
                 )
@@ -3989,8 +4187,25 @@ WHY: <1-2 crisp sentences explaining why this step is valid>
 
 ### FINAL RESULT:
 <Verified final answer clearly highlighted>""".trimIndent()
+            mode == LiveLensMode.TO_LATEX ->
+                """You are a precision LaTeX math and engineering transcriber.$multiBoxHint
+Transcribe every printed or handwritten math equation, circuit formula, matrix, or derivation shown in this image into clean, ready-to-compile LaTeX.
+- Present each transcribed expression in a display math block using ${'$'}${'$'} ... ${'$'}${'$'}.
+- Also include a fenced ```latex ... ``` block containing the raw copyable LaTeX expressions cleanly separated by blank lines.
+- Do NOT solve unless an equals sign is already present; focus on exact transcription and fix minor handwriting ambiguities.""".trimIndent()
+            mode == LiveLensMode.EXTRACT_TABLE ->
+                """You are a precision structured data and table extractor.$multiBoxHint
+Parse the printed schedule, datasheet, receipt, timetable, or tabular data shown in this image into ONE clean GitHub-Flavored Markdown pipe table:
+| Column 1 | Column 2 | Column 3 |
+| --- | --- | --- |
+| value | value | value |
+- Preserve all column headers, rows, numbers, units, and totals accurately.
+- Keep cell values clean and single-line so they export cleanly to CSV.""".trimIndent()
             else ->
-                "You are an expert UI Engineer and Systems Architect.$multiBoxHint Inspect this hand-drawn sketch, wireframe, flowchart, circuit diagram, or truth table. If it is a UI wireframe, generate a complete, self-contained single-file HTML+CSS responsive working UI wrapped in ```html ... ```. If it is a flowchart, block diagram, state machine, or table, convert it into clean Mermaid.js code wrapped in ```mermaid ... ``` AND a LaTeX tabular/equation block."
+                """You are an expert Software Engineer and Code OCR Transcriber.$multiBoxHint
+Transcribe printed, screen, or handwritten whiteboard code in this image into a clean, formatted, syntax-highlighted fenced code block (e.g. ```kotlin, ```python, ```cpp, ```html, ```mermaid).
+- Automatically fix common OCR character errors (such as 0 vs O, 1 vs l vs I, missing semicolons, mismatched quotes/braces, and broken indentation) while preserving the original logic.
+- If the image is a UI wireframe or flowchart instead of source code, output a self-contained ```html ... ``` or ```mermaid ... ``` block.""".trimIndent()
         }
         val userPrompt = when {
             overlayTranslateMode ->
@@ -4005,13 +4220,20 @@ WHY: <1-2 crisp sentences explaining why this step is valid>
                 "Read all visible text in this image and translate it cleanly into $targetLanguage."
             mode == LiveLensMode.SOLVE_STEP_BY_STEP ->
                 "Solve the math equation, physics/circuit derivation, or code error shown in this image using the structured STEP 01 / WHY / FINAL RESULT format."
+            mode == LiveLensMode.TO_LATEX ->
+                "Convert all printed or handwritten equations and formulas in this image into clean copyable LaTeX blocks with display math preview."
+            mode == LiveLensMode.EXTRACT_TABLE ->
+                "Extract the table, schedule, datasheet, or receipt in this image into a structured Markdown pipe table ready for CSV export."
             else ->
-                "Digitize this hand-drawn wireframe, diagram, or whiteboard sketch into clean runnable HTML/CSS or Mermaid/LaTeX code."
+                "Transcribe this printed or whiteboard code into a clean syntax-highlighted fenced code block, automatically fixing common OCR character errors (0/O, 1/l, missing semicolons)."
         }
         val maxLensTokens = when {
             overlayTranslateMode -> 1000
             multiBoxCount >= 2 -> 2000
-            mode == LiveLensMode.SOLVE_STEP_BY_STEP || mode == LiveLensMode.WHITEBOARD_TO_CODE -> 1600
+            mode == LiveLensMode.SOLVE_STEP_BY_STEP ||
+                mode == LiveLensMode.TO_LATEX ||
+                mode == LiveLensMode.WHITEBOARD_TO_CODE ||
+                mode == LiveLensMode.EXTRACT_TABLE -> 1600
             else -> 720
         }
 
@@ -4074,9 +4296,14 @@ WHY: <1-2 crisp sentences explaining why this step is valid>
                     )
                 }
 
-                val resultText = if (mode == LiveLensMode.SOLVE_STEP_BY_STEP) {
+                val resultText = if (
+                    mode == LiveLensMode.SOLVE_STEP_BY_STEP ||
+                    mode == LiveLensMode.TO_LATEX ||
+                    mode == LiveLensMode.WHITEBOARD_TO_CODE ||
+                    mode == LiveLensMode.EXTRACT_TABLE
+                ) {
                     stripReasoningTagsOnly(rawOut)
-                        .ifBlank { "Could not read equations or diagram details. Hold steady and try again." }
+                        .ifBlank { "Could not read equations, code, or table details. Hold steady and try again." }
                 } else {
                     cleanWidgetAnswerText(rawOut)
                         .ifBlank { "Could not read details from this frame. Hold steady and try again." }

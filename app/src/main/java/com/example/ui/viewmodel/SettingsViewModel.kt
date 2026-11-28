@@ -917,19 +917,25 @@ class SettingsViewModel(
         }
     }
 
-    fun addMemory(fact: String, category: String = "Preference", temporary7Days: Boolean = false) {
+    fun addMemory(
+        fact: String,
+        category: String = "Preference",
+        temporary7Days: Boolean = false,
+        triggerKeywords: String = ""
+    ) {
         viewModelScope.launch {
             val id = repository.addMemory(
                 fact = fact,
                 category = category,
                 source = "Manual",
-                temporary7Days = temporary7Days
+                temporary7Days = temporary7Days,
+                triggerKeywords = triggerKeywords
             )
             if (id > 0L) {
-                vaultStatusMessage.value = if (temporary7Days) {
-                    "MEMORY // Saved to Memory Bank (7-day TTL)."
-                } else {
-                    "MEMORY // Saved to Memory Bank."
+                vaultStatusMessage.value = when {
+                    triggerKeywords.isNotBlank() -> "MEMORY // Saved conditional rule (triggers: ${triggerKeywords.trim()})."
+                    temporary7Days -> "MEMORY // Saved to Memory Bank (7-day TTL)."
+                    else -> "MEMORY // Saved to Memory Bank."
                 }
             }
         }

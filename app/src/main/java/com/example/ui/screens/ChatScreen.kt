@@ -104,8 +104,10 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FactCheck
+import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.PushPin
@@ -152,6 +154,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -180,6 +183,7 @@ import com.example.util.PromptPasteMinifier
 import com.example.util.SemanticEmbeddingEngine
 import com.example.util.SemanticSearchHit
 import com.example.ui.components.ActiveToolsDrawerSheet
+import com.example.ui.components.RightDrawerTab
 import com.example.ui.components.AgentsMdInitDialog
 import com.example.ui.components.CallingLaunchOverlay
 import com.example.ui.components.ChatMinimapScrubber
@@ -231,6 +235,7 @@ import com.example.ui.theme.SwissInk
 import com.example.ui.theme.SwissMuted
 import com.example.ui.theme.SwissPaper
 import com.example.ui.theme.SwissSignalRed
+import com.example.ui.theme.SwissSignalRedTint
 import com.example.ui.theme.SwissSubtleFill
 import com.example.ui.theme.SwissVerifiedInk
 import com.example.ui.theme.SwissVerifiedTint
@@ -332,6 +337,7 @@ fun ChatScreen(
     var showMemoryBank by remember { mutableStateOf(false) }
     var showCommandPalette by remember { mutableStateOf(false) }
     var showActiveToolsDrawer by remember { mutableStateOf(false) }
+    var activeRightDrawerTab by remember { mutableStateOf(RightDrawerTab.TOOLS) }
     var showVoiceNotesSheet by remember { mutableStateOf(false) }
     var clipboardCountdownSec by remember { mutableIntStateOf(6) }
 
@@ -1984,6 +1990,33 @@ fun ChatScreen(
                             val checkpointAfter = if (!state.ghostModeEnabled) {
                                 state.threadCheckpoints.firstOrNull { it.afterMessageId == msg.id }
                             } else null
+                            val triggeredRuleCount = remember(
+                                msg.id,
+                                msg.content,
+                                state.memories,
+                                state.activeMemoryProfile,
+                                state.memoryInjectionEnabled,
+                                state.triggeredContextRulesByMessageId
+                            ) {
+                                if (msg.role != "USER" || !state.memoryInjectionEnabled) {
+                                    0
+                                } else {
+                                    val recorded = state.triggeredContextRulesByMessageId[msg.id]?.size ?: 0
+                                    if (recorded > 0) {
+                                        recorded
+                                    } else {
+                                        state.memories.count { mem ->
+                                            mem.isEnabled &&
+                                                !mem.isPinned &&
+                                                mem.hasTriggerKeywords &&
+                                                (state.activeMemoryProfile == MemoryProfile.ALL ||
+                                                    mem.profile.equals("ALL", ignoreCase = true) ||
+                                                    mem.profile.equals(state.activeMemoryProfile.name, ignoreCase = true)) &&
+                                                mem.matchesPromptKeywords(msg.content)
+                                        }
+                                    }
+                                }
+                            }
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ChatMessageCell(
                                     index = index + 1,
@@ -2000,6 +2033,7 @@ fun ChatScreen(
                                     isSummarizingCheckpoint = state.summarizingCheckpointMsgId == msg.id,
                                     factClaims = state.factCheckByMessageId[msg.id].orEmpty(),
                                     isFactChecking = msg.id in state.checkingFactMessageIds,
+                                    triggeredRuleCount = triggeredRuleCount,
                                     isPinnedReference = state.pinnedReference?.id == "msg_${msg.id}",
                                     onPinReference = {
                                         if (state.pinnedReference?.id == "msg_${msg.id}") {
@@ -2012,6 +2046,14 @@ fun ChatScreen(
                                                 id = "msg_${msg.id}"
                                             )
                                         }
+                                    },
+                                    onRememberThis = { viewModel.rememberMessage(msg) },
+                                    onForkFromHere = { viewModel.forkConversationFromMessage(msg) },
+                                    onSendToScratchpad = { snippet ->
+                                        viewModel.sendToScratchpad(
+                                            snippet = snippet,
+                                            label = "#${index + 1} ${msg.modelLabel ?: "AI"}"
+                                        )
                                     },
                                     onCopy = {
                                         clipboard.setText(AnnotatedString(msg.content))
@@ -3251,6 +3293,17 @@ fun ChatScreen(
                     )
 
                     SwissToggleCell(
+                        label = if (state.scratchpadText.isNotBlank()) "PAD*" else "PAD",
+                        selected = state.scratchpadText.isNotBlank(),
+                        useSignalRedWhenSelected = true,
+                        onClick = {
+                            activeRightDrawerTab = RightDrawerTab.SCRATCHPAD
+                            showActiveToolsDrawer = true
+                        },
+                        modifier = Modifier.testTag("composer_scratchpad_chip")
+                    )
+
+                    SwissToggleCell(
                         label = if (state.isSavingNote) "SAVING…" else "NOTES (${state.voiceNotes.size})",
                         selected = state.isSavingNote,
                         onClick = { showVoiceNotesSheet = true },
@@ -3355,6 +3408,57 @@ fun ChatScreen(
                             .height(1.dp)
                             .background(SwissConcrete)
                     )
+                }
+
+                // Live Keyword-Triggered Conditional Memory Rules Indicator above the prompt input
+                val liveMatchedRules = remember(
+                    inputText,
+                    state.memories,
+                    state.activeMemoryProfile,
+                    state.memoryInjectionEnabled
+                ) {
+                    if (!state.memoryInjectionEnabled || inputText.isBlank()) {
+                        emptyList()
+                    } else {
+                        state.memories.filter { mem ->
+                            mem.isEnabled &&
+                                !mem.isPinned &&
+                                mem.hasTriggerKeywords &&
+                                (state.activeMemoryProfile == MemoryProfile.ALL ||
+                                    mem.profile.equals("ALL", ignoreCase = true) ||
+                                    mem.profile.equals(state.activeMemoryProfile.name, ignoreCase = true)) &&
+                                mem.matchesPromptKeywords(inputText)
+                        }
+                    }
+                }
+                if (liveMatchedRules.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SwissSignalRedTint)
+                            .border(1.dp, SwissSignalRed, RectangleShape)
+                            .clickable { showMemoryBank = true }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .testTag("composer_triggered_context_rules_pill"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "[ +${liveMatchedRules.size} CONTEXT RULE${if (liveMatchedRules.size == 1) "" else "S"} ]",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = SwissSignalRed
+                        )
+                        Text(
+                            text = liveMatchedRules.joinToString(" · ") { it.fact.take(28) },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SwissInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 8.dp)
+                        )
+                    }
                 }
 
                 // Local Token-Saving Paste Minifier Pill (auto-triggers on long pastes >= 1,500 chars)
@@ -3672,7 +3776,14 @@ fun ChatScreen(
                 onOpenLiveLens = { onOpenLiveLens(false) },
                 onOpenKnowledge = onOpenKnowledge,
                 onOpenSettings = onOpenSettings,
-                onDismiss = { showActiveToolsDrawer = false }
+                onDismiss = { showActiveToolsDrawer = false },
+                activeTab = activeRightDrawerTab,
+                onSelectTab = { activeRightDrawerTab = it },
+                scratchpadText = state.scratchpadText,
+                onUpdateScratchpad = viewModel::updateScratchpad,
+                onInsertScratchpadToPrompt = { padSnippet ->
+                    inputText = if (inputText.isBlank()) padSnippet else "$inputText\n$padSnippet"
+                }
             )
         }
     }
@@ -4237,7 +4348,9 @@ fun ChatScreen(
             onSelectProfile = viewModel::setMemoryProfile,
             onToggleSemanticAutoAttach = viewModel::setSemanticAutoAttach,
             onToggleAutoExtract = viewModel::setAutoExtractMemories,
-            onAddMemory = { fact, cat, prof, temp7d -> viewModel.addMemory(fact, cat, prof, temp7d) },
+            onAddMemory = { fact, cat, prof, temp7d, triggerKw ->
+                viewModel.addMemory(fact, cat, prof, temp7d, triggerKw)
+            },
             onUpdateMemory = viewModel::updateMemory,
             onToggleMemory = viewModel::toggleMemory,
             onTogglePinMemory = viewModel::setMemoryPinned,
@@ -4743,8 +4856,12 @@ private fun ChatMessageCell(
     onInspectJson: () -> Unit,
     onOpenCitationUrl: (String) -> Unit,
     onOpenProxySettings: () -> Unit,
+    triggeredRuleCount: Int = 0,
     isPinnedReference: Boolean = false,
-    onPinReference: () -> Unit = {}
+    onPinReference: () -> Unit = {},
+    onRememberThis: () -> Unit = {},
+    onForkFromHere: () -> Unit = {},
+    onSendToScratchpad: (String) -> Unit = {}
 ) {
     val message = node.message
     val isUser = message.role == "USER"
@@ -4806,6 +4923,19 @@ private fun ChatMessageCell(
         }
 
         if (isUser) {
+            if (triggeredRuleCount > 0) {
+                Text(
+                    text = "[ +$triggeredRuleCount CONTEXT RULE${if (triggeredRuleCount == 1) "" else "S"} ]",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = SwissSignalRed,
+                    modifier = Modifier
+                        .padding(bottom = 4.dp)
+                        .background(SwissSignalRedTint, RectangleShape)
+                        .border(1.dp, SwissSignalRed, RectangleShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                        .testTag("message_context_rules_${message.id}")
+                )
+            }
             // Stark inverted obsidian block for user input
             Surface(
                 color = SwissInk,
@@ -4834,6 +4964,36 @@ private fun ChatMessageCell(
                                 onSwitchBranch = onSwitchBranch,
                                 inverted = true
                             )
+                            if (message.content.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clickable(onClick = onRememberThis)
+                                        .padding(2.dp)
+                                        .testTag("remember_message_${message.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Psychology,
+                                        contentDescription = "Remember this to Memory Bank",
+                                        tint = SwissConcrete,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            if (canModify) {
+                                Box(
+                                    modifier = Modifier
+                                        .clickable(onClick = onForkFromHere)
+                                        .padding(2.dp)
+                                        .testTag("fork_message_${message.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CallSplit,
+                                        contentDescription = "Fork conversation from here",
+                                        tint = SwissConcrete,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
                             if (message.content.isNotBlank()) {
                                 Box(
                                     modifier = Modifier
@@ -4932,7 +5092,8 @@ private fun ChatMessageCell(
                             MarkdownText(
                                 markdown = message.content,
                                 showThinking = showThinking,
-                                thinkingDurationSec = message.thinkingDurationSec
+                                thinkingDurationSec = message.thinkingDurationSec,
+                                onSendToScratchpad = onSendToScratchpad
                             )
                         } else if (isStreamingThis) {
                             Text(
@@ -4988,6 +5149,29 @@ private fun ChatMessageCell(
                                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
+                                    SwissIconCell(
+                                        icon = Icons.Outlined.Psychology,
+                                        contentDescription = "Remember this to Memory Bank",
+                                        onClick = onRememberThis,
+                                        cellSize = 36.dp,
+                                        modifier = Modifier.testTag("remember_message_${message.id}")
+                                    )
+                                    if (canModify) {
+                                        SwissIconCell(
+                                            icon = Icons.Outlined.CallSplit,
+                                            contentDescription = "Fork conversation from here",
+                                            onClick = onForkFromHere,
+                                            cellSize = 36.dp,
+                                            modifier = Modifier.testTag("fork_message_${message.id}")
+                                        )
+                                    }
+                                    SwissIconCell(
+                                        icon = Icons.Outlined.NoteAdd,
+                                        contentDescription = "Send to Scratchpad",
+                                        onClick = { onSendToScratchpad(message.content) },
+                                        cellSize = 36.dp,
+                                        modifier = Modifier.testTag("send_message_to_scratchpad_${message.id}")
+                                    )
                                     SwissIconCell(
                                         icon = if (isPinnedReference) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                                         contentDescription = if (isPinnedReference) "Unpin reference card" else "Pin to top split-pane",

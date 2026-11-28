@@ -62,7 +62,7 @@ fun MemoryBankDialog(
     onSelectProfile: (MemoryProfile) -> Unit = {},
     onToggleSemanticAutoAttach: (Boolean) -> Unit = {},
     onToggleAutoExtract: (Boolean) -> Unit,
-    onAddMemory: (fact: String, category: String, profile: String, temporary7Days: Boolean) -> Unit,
+    onAddMemory: (fact: String, category: String, profile: String, temporary7Days: Boolean, triggerKeywords: String) -> Unit,
     onUpdateMemory: (UserMemoryInfo) -> Unit,
     onToggleMemory: (Long, Boolean) -> Unit,
     onTogglePinMemory: (Long, Boolean) -> Unit = { _, _ -> },
@@ -74,6 +74,7 @@ fun MemoryBankDialog(
     onDismiss: () -> Unit
 ) {
     var factInput by remember { mutableStateOf("") }
+    var triggerKeywordsInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Preference") }
     var selectedFactProfile by remember(activeProfile) { mutableStateOf(activeProfile.name) }
     var newFactTemporary7d by remember { mutableStateOf(false) }
@@ -337,14 +338,22 @@ fun MemoryBankDialog(
                                                     fact = clean,
                                                     category = selectedCategory,
                                                     profile = selectedFactProfile,
-                                                    expiresAtMs = updatedExpiry
+                                                    expiresAtMs = updatedExpiry,
+                                                    triggerKeywords = triggerKeywordsInput.trim()
                                                 )
                                             )
                                             editingMemory = null
                                         } else {
-                                            onAddMemory(clean, selectedCategory, selectedFactProfile, newFactTemporary7d)
+                                            onAddMemory(
+                                                clean,
+                                                selectedCategory,
+                                                selectedFactProfile,
+                                                newFactTemporary7d,
+                                                triggerKeywordsInput.trim()
+                                            )
                                         }
                                         factInput = ""
+                                        triggerKeywordsInput = ""
                                     }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 14.dp)
@@ -357,6 +366,17 @@ fun MemoryBankDialog(
                             )
                         }
                     }
+                    OutlinedTextField(
+                        value = triggerKeywordsInput,
+                        onValueChange = { triggerKeywordsInput = it },
+                        label = { Text("Trigger Keywords (comma-separated, optional)") },
+                        placeholder = { Text("e.g. latex, sql, kotlin, exam — leave blank or Pin for Always Active") },
+                        shape = RectangleShape,
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("memory_trigger_keywords_input")
+                    )
                 }
 
                 // Stored Memories List
@@ -452,6 +472,13 @@ fun MemoryBankDialog(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = if (mem.isEnabled) SwissInk else SwissMuted
                                     )
+                                    if (mem.hasTriggerKeywords) {
+                                        Text(
+                                            text = "TRIGGER KW: ${mem.triggerKeywords}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = SwissSignalRed
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { onTogglePinMemory(mem.id, !mem.isPinned) },
@@ -474,6 +501,7 @@ fun MemoryBankDialog(
                                 IconButton(onClick = {
                                     editingMemory = mem
                                     factInput = mem.fact
+                                    triggerKeywordsInput = mem.triggerKeywords
                                     selectedCategory = mem.category
                                     newFactTemporary7d = mem.isTemporary
                                 }) {

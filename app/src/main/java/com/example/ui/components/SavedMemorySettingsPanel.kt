@@ -55,7 +55,7 @@ fun SavedMemorySettingsPanel(
     memories: List<UserMemoryInfo>,
     autoExtractEnabled: Boolean,
     onToggleAutoExtract: (Boolean) -> Unit,
-    onAddMemory: (fact: String, category: String, temporary7Days: Boolean) -> Unit,
+    onAddMemory: (fact: String, category: String, temporary7Days: Boolean, triggerKeywords: String) -> Unit,
     onUpdateMemory: (UserMemoryInfo) -> Unit,
     onTogglePin: (Long, Boolean) -> Unit,
     onToggleEnabled: (Long, Boolean) -> Unit,
@@ -67,6 +67,7 @@ fun SavedMemorySettingsPanel(
     modifier: Modifier = Modifier
 ) {
     var factDraft by remember { mutableStateOf("") }
+    var triggerKeywordsDraft by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Preference") }
     var selectedProfile by remember { mutableStateOf(MemoryProfile.ALL) }
     var newFactTemporary7d by remember { mutableStateOf(false) }
@@ -217,19 +218,34 @@ fun SavedMemorySettingsPanel(
                                         target.copy(
                                             fact = clean,
                                             category = selectedCategory,
-                                            expiresAtMs = updatedExpiry
+                                            expiresAtMs = updatedExpiry,
+                                            triggerKeywords = triggerKeywordsDraft.trim()
                                         )
                                     )
                                     editingEntry = null
                                 } else {
-                                    onAddMemory(clean, selectedCategory, newFactTemporary7d)
+                                    onAddMemory(clean, selectedCategory, newFactTemporary7d, triggerKeywordsDraft.trim())
                                 }
                                 factDraft = ""
+                                triggerKeywordsDraft = ""
                             }
                         },
                         modifier = Modifier.testTag("settings_memory_save_btn")
                     )
                 }
+
+                OutlinedTextField(
+                    value = triggerKeywordsDraft,
+                    onValueChange = { triggerKeywordsDraft = it },
+                    label = { Text("Trigger Keywords (comma-separated, optional)") },
+                    placeholder = { Text("e.g. kotlin, circuit, latex — injected only when prompt matches") },
+                    shape = RectangleShape,
+                    singleLine = true,
+                    colors = swissTextFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_memory_trigger_keywords_input")
+                )
 
                 // Stored Memory Entries
                 if (filteredMemories.isEmpty()) {
@@ -323,6 +339,13 @@ fun SavedMemorySettingsPanel(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = if (mem.isEnabled) SwissInk else SwissMuted
                                     )
+                                    if (mem.hasTriggerKeywords) {
+                                        Text(
+                                            text = "TRIGGER KW: ${mem.triggerKeywords}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = SwissSignalRed
+                                        )
+                                    }
                                 }
 
                                 // 1-Tap Pin (Always Include)
@@ -343,6 +366,7 @@ fun SavedMemorySettingsPanel(
                                     onClick = {
                                         editingEntry = mem
                                         factDraft = mem.fact
+                                        triggerKeywordsDraft = mem.triggerKeywords
                                         selectedCategory = mem.category
                                         newFactTemporary7d = mem.isTemporary
                                     },
