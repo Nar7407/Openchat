@@ -35,10 +35,13 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -142,6 +145,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -151,6 +155,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -1242,9 +1247,24 @@ fun ChatScreen(
                 .fillMaxSize()
                 .background(SwissCanvas)
         ) {
+            val density = LocalDensity.current
+            val imeBottomPx = WindowInsets.ime.getBottom(density)
+            val isKeyboardOpen = imeBottomPx > 0
+            var isPromptInputFocused by remember { mutableStateOf(false) }
+
             val isCompactViewport = maxHeight < 500.dp || maxWidth < 380.dp
             val isWideScreen = maxWidth >= 720.dp
             val effectiveMiniMode = state.miniModeEnabled || isCompactViewport
+            val hideSecondaryChrome = effectiveMiniMode || isKeyboardOpen
+
+            LaunchedEffect(isKeyboardOpen, isPromptInputFocused) {
+                if ((isKeyboardOpen || isPromptInputFocused) && displayedNodes.isNotEmpty()) {
+                    delay(80L)
+                    runCatching {
+                        listState.animateScrollToItem(displayedNodes.lastIndex)
+                    }
+                }
+            }
 
             val estimatedCtxTokens = remember(state.branchNodes, state.activeConversation) {
                 val chars = state.branchNodes.sumOf { it.message.content.length }
@@ -1282,7 +1302,7 @@ fun ChatScreen(
                             contentDescription = "Open conversations",
                             onClick = { scope.launch { drawerState.open() } },
                             bordered = false,
-                            cellSize = if (effectiveMiniMode) 44.dp else 52.dp,
+                            cellSize = if (hideSecondaryChrome) 44.dp else 52.dp,
                             modifier = Modifier
                                 .fillMaxHeight()
                                 .testTag("chat_drawer_button")
@@ -1418,15 +1438,16 @@ fun ChatScreen(
                             contentDescription = "New Chat",
                             onClick = viewModel::requestNewChat,
                             bordered = false,
-                            cellSize = if (effectiveMiniMode) 44.dp else 52.dp,
+                            cellSize = if (hideSecondaryChrome) 44.dp else 52.dp,
                             modifier = Modifier
                                 .fillMaxHeight()
                                 .testTag("top_new_chat_button")
                         )
                     }
 
-                    // Active Persona / Quick Command Strip (auto-hides in Split-Screen / Mini Mode)
-                    if (!effectiveMiniMode) {
+                    // Active Persona / Quick Command Strip & Duplicate Profile Sub-Bars
+                    // Auto-collapse in Split-Screen / Mini Mode and whenever the soft keyboard is open
+                    if (!hideSecondaryChrome) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1780,8 +1801,10 @@ fun ChatScreen(
                     )
                 }
 
-            // Status Notice Banner (ACTION // Call banners & slash command confirmations)
-            AnimatedVisibility(visible = state.statusNotice != null) {
+            // Status Notice Banner (Auto-hides non-action dismissible banners while soft keyboard is open)
+            val showTopStatusBanner = state.statusNotice != null &&
+                (!isKeyboardOpen || state.statusNotice!!.startsWith("ACTION //"))
+            AnimatedVisibility(visible = showTopStatusBanner) {
                 state.statusNotice?.let { notice ->
                     val isActionBanner = notice.startsWith("ACTION //")
                     Row(
@@ -1812,8 +1835,8 @@ fun ChatScreen(
                 }
             }
 
-            // Error Banner
-            AnimatedVisibility(visible = state.errorToast != null) {
+            // Error Banner (hidden temporarily while actively typing if keyboard open so feed stays visible)
+            AnimatedVisibility(visible = state.errorToast != null && !isKeyboardOpen) {
                 state.errorToast?.let { toast ->
                     ErrorBanner(
                         message = toast,
@@ -1825,7 +1848,7 @@ fun ChatScreen(
             }
 
             // One-Tap Session Takeaway Saver Toast Banner on "+ NEW" (8+ messages)
-            AnimatedVisibility(visible = state.pendingNewChatTakeawayCount != null) {
+            AnimatedVisibility(visible = state.pendingNewChatTakeawayCount != null && !isKeyboardOpen) {
                 state.pendingNewChatTakeawayCount?.let { msgCount ->
                     Column(
                         modifier = Modifier
@@ -2550,8 +2573,8 @@ fun ChatScreen(
                     )
                 }
 
-                // Opt-in 6-Second Smart Clipboard Quick-Action Bar ([PASTE], [EXPLAIN], [FIX ERROR])
-                AnimatedVisibility(visible = state.clipboardHint != null) {
+                // Opt-in 6-Second Smart Clipboard Quick-Action Bar (auto-hides when soft keyboard is open)
+                AnimatedVisibility(visible = state.clipboardHint != null && !isKeyboardOpen) {
                     state.clipboardHint?.let { hint ->
                         Column(modifier = Modifier.testTag("smart_clipboard_pill_bar")) {
                             Column(
@@ -3044,8 +3067,8 @@ fun ChatScreen(
                 }
 
                 // Compact Power-User Grounding, Native Tools, Live Lens/Voice/Cam/Snip, Batch Docs & Memory Strip
-                // Auto-collapses cleanly in Small Window / Split-Screen Mini Mode to maximize chat viewport
-                if (!effectiveMiniMode) {
+                // Auto-collapses cleanly in Small Window / Mini Mode and while the soft keyboard is open
+                if (!hideSecondaryChrome) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3396,8 +3419,8 @@ fun ChatScreen(
                     onStop = { ttsController.stop() }
                 )
 
-                // Negative-Constraint Quick Pill Bar directly above the keyboard
-                if (!effectiveMiniMode) {
+                // Negative-Constraint Quick Pill Bar (auto-collapses while soft keyboard is open to keep chat visible)
+                if (!hideSecondaryChrome) {
                     NegativeConstraintPillBar(
                         activeConstraints = state.activeConstraints,
                         onToggleConstraint = viewModel::toggleConstraint
@@ -3569,11 +3592,16 @@ fun ChatScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         },
-                        maxLines = 5,
+                        minLines = 1,
+                        maxLines = 4,
                         shape = RectangleShape,
                         colors = swissTextFieldColors(containerColor = SwissCanvas),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(max = 112.dp)
+                            .onFocusChanged { focusState ->
+                                isPromptInputFocused = focusState.isFocused
+                            }
                             .testTag("chat_prompt_input")
                     )
 
